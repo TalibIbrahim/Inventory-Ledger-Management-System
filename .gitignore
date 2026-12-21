@@ -36,3 +36,6 @@ electron_log*.txt
 # AI agent tooling / skills
 .agents/
 .claude/
+
+# Internal docs (local only)
+internal_docs/

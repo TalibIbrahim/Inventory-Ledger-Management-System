@@ -28,8 +28,43 @@ const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${REPO_OWNER}/${
 
 let mainWindow: BrowserWindow | null = null;
 let downloadedMacDmgPath: string | null = null;
+let downloadedMacVersion: string | null = null;
+let macInstallStarted = false;
 let isChecking = false;
 let isDownloading = false;
+
+// Offline / flaky-network errors aren't worth showing — the next periodic check retries.
+const NETWORK_ERROR_CODES = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EPIPE', 'ECONNABORTED',
+]);
+
+function isNetworkError(err: any): boolean {
+  if (NETWORK_ERROR_CODES.has(err?.code)) return true;
+  const msg = String(err?.message ?? err ?? '');
+  return /ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ERR_INTERNET_DISCONNECTED|ERR_NAME_NOT_RESOLVED|ERR_NETWORK_CHANGED|ERR_CONNECTION/i.test(msg);
+}
+
+function reportError(err: any, fallback: string) {
+  if (isNetworkError(err)) {
+    console.warn('Update check skipped (network):', err?.message ?? err);
+    sendStatus('not-available');
+    return;
+  }
+  sendStatus('error', { message: err?.message || fallback });
+}
+
+/**
+ * The .app bundle the user is actually running, wherever they put it.
+ * Returns null when running from a read-only spot (mounted DMG, App Translocation).
+ */
+function getRunningAppBundle(): string | null {
+  const match = app.getPath('exe').match(/^(.*?\.app)\/Contents\/MacOS\//);
+  if (!match) return null;
+  const bundle = match[1];
+  if (bundle.startsWith('/Volumes/') || bundle.includes('/AppTranslocation/')) return null;
+  return bundle;
+}
 
 /**
  * Compare two semver strings (e.g. "1.0.7" vs "1.0.6")
@@ -72,7 +107,14 @@ export function initAutoUpdater(win: BrowserWindow) {
       sendStatus('ready', { version: info.version, releaseNotes: info.releaseNotes });
     });
     autoUpdater.on('error', (err) => {
-      sendStatus('error', { message: err?.message ?? 'Update check failed' });
+      reportError(err, 'Update check failed');
+    });
+  }
+
+  // ─── macOS: silently apply a downloaded update whenever the app quits ──
+  if (process.platform === 'darwin') {
+    app.on('will-quit', () => {
+      if (downloadedMacDmgPath && !macInstallStarted) startMacInstall(false);
     });
   }
 
@@ -109,7 +151,7 @@ async function checkUpdates() {
       try {
         await autoUpdater.checkForUpdates();
       } catch (err: any) {
-        sendStatus('error', { message: err?.message || 'Update check failed' });
+        reportError(err, 'Update check failed');
       } finally {
         isChecking = false;
       }
@@ -137,6 +179,12 @@ async function checkUpdates() {
       return;
     }
 
+    // Already downloaded this version — it installs on next quit.
+    if (downloadedMacVersion === latestVersion && downloadedMacDmgPath && fs.existsSync(downloadedMacDmgPath)) {
+      sendStatus('ready', { version: latestVersion, releaseNotes: release.body });
+      return;
+    }
+
     // New version found!
     sendStatus('available', {
       version: latestVersion,
@@ -161,7 +209,6 @@ async function checkUpdates() {
     // Begin downloading DMG in background
     isDownloading = true;
     const destPath = path.join(app.getPath('temp'), asset.name);
-    downloadedMacDmgPath = destPath;
 
     await downloadFileWithProgress(
       asset.browser_download_url,
@@ -177,13 +224,16 @@ async function checkUpdates() {
     );
 
     isDownloading = false;
+    // Only mark as installable once the full file is on disk.
+    downloadedMacDmgPath = destPath;
+    downloadedMacVersion = latestVersion;
     sendStatus('ready', {
       version: latestVersion,
       releaseNotes: release.body,
     });
   } catch (err: any) {
     isDownloading = false;
-    sendStatus('error', { message: err?.message || 'Failed to check GitHub releases' });
+    reportError(err, 'Failed to check GitHub releases');
   } finally {
     isChecking = false;
   }
@@ -201,52 +251,80 @@ function installUpdate() {
   }
 
   if (process.platform === 'darwin' && downloadedMacDmgPath && fs.existsSync(downloadedMacDmgPath)) {
-    // Generate macOS helper install script
-    const scriptPath = path.join(app.getPath('temp'), 'axiom_apply_update.sh');
-    const targetApp = '/Applications/Axiom Stock Ledger.app';
-    const scriptContent = `#!/bin/bash
+    startMacInstall(true);
+    app.quit();
+  }
+}
+
+/**
+ * Spawn a detached script that waits for this app to exit, then swaps the
+ * running .app bundle (wherever it lives) for the one in the downloaded DMG.
+ * relaunch=false is the silent install-on-quit path: no windows, no prompts.
+ */
+function startMacInstall(relaunch: boolean) {
+  if (!downloadedMacDmgPath || !fs.existsSync(downloadedMacDmgPath)) return;
+  macInstallStarted = true;
+
+  const targetApp = getRunningAppBundle() ?? '/Applications/Axiom Stock Ledger.app';
+  const scriptPath = path.join(app.getPath('temp'), 'axiom_apply_update.sh');
+  const scriptContent = `#!/bin/bash
 # Wait (max ~30s) for the running app to fully quit — it flushes cloud sync first.
 for i in $(seq 1 60); do
   kill -0 ${process.pid} 2>/dev/null || break
   sleep 0.5
 done
 sleep 0.5
-DMG_PATH="${downloadedMacDmgPath}"
-TARGET_APP="${targetApp}"
+DMG_PATH=${JSON.stringify(downloadedMacDmgPath)}
+TARGET_APP=${JSON.stringify(targetApp)}
+RELAUNCH=${relaunch ? 1 : 0}
+TARGET_DIR=$(dirname "$TARGET_APP")
+STAGED="$TARGET_DIR/.axiom_update_$$.app"
+BACKUP="$TARGET_DIR/.axiom_old_$$.app"
 MOUNT_DIR=$(mktemp -d /tmp/axiom_mount_XXXXXX)
+INSTALLED=0
 
-if hdiutil attach "$DMG_PATH" -mountpoint "$MOUNT_DIR" -nobrowse -quiet; then
+if hdiutil attach "$DMG_PATH" -mountpoint "$MOUNT_DIR" -nobrowse -noautoopen -quiet; then
   SOURCE_APP=$(find "$MOUNT_DIR" -maxdepth 1 -name "*.app" | head -n 1)
-  if [ -n "$SOURCE_APP" ] && [ -d "$SOURCE_APP" ]; then
-    rm -rf "$TARGET_APP" 2>/dev/null || true
-    cp -R "$SOURCE_APP" /Applications/ 2>/dev/null || true
-    xattr -rd com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+  # Copy next to the old app first, so a failed copy never leaves the user without an app.
+  if [ -n "$SOURCE_APP" ] && ditto "$SOURCE_APP" "$STAGED" 2>/dev/null; then
+    xattr -rd com.apple.quarantine "$STAGED" 2>/dev/null || true
+    if [ ! -e "$TARGET_APP" ] || mv "$TARGET_APP" "$BACKUP" 2>/dev/null; then
+      if mv "$STAGED" "$TARGET_APP" 2>/dev/null; then
+        rm -rf "$BACKUP"
+        INSTALLED=1
+      else
+        mv "$BACKUP" "$TARGET_APP" 2>/dev/null || true
+      fi
+    fi
   fi
-  hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || true
+  rm -rf "$STAGED" 2>/dev/null || true
+  hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
   rm -rf "$MOUNT_DIR"
-  if [ -d "$TARGET_APP" ]; then
-    open "$TARGET_APP"
-    exit 0
-  fi
 fi
 
-# Fallback: Open DMG for standard drag & drop
-open "$DMG_PATH"
+if [ "$INSTALLED" = 1 ]; then
+  rm -f "$DMG_PATH"
+  [ "$RELAUNCH" = 1 ] && open "$TARGET_APP"
+  exit 0
+fi
+
+# Couldn't replace in place (e.g. no write access to that folder).
+# Clicked "Restart To Update": fall back to the DMG for drag & drop.
+# Silent quit: do nothing — the old app stays and the next launch retries.
+[ "$RELAUNCH" = 1 ] && open "$DMG_PATH"
+exit 0
 `;
 
-    try {
-      fs.writeFileSync(scriptPath, scriptContent, { mode: 0o755 });
-      const child = spawn('/bin/bash', [scriptPath], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-      app.quit();
-    } catch {
-      // If executing script fails, open DMG file for the user
-      shell.openPath(downloadedMacDmgPath);
-      app.quit();
-    }
+  try {
+    fs.writeFileSync(scriptPath, scriptContent, { mode: 0o755 });
+    const child = spawn('/bin/bash', [scriptPath], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch {
+    // If executing script fails, open DMG file for the user
+    if (relaunch) shell.openPath(downloadedMacDmgPath);
   }
 }
 
@@ -265,10 +343,11 @@ function fetchLatestGitHubRelease(): Promise<any> {
       },
     };
 
-    https
+    const req = https
       .get(options, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           // Handle redirect
+          res.resume();
           https.get(res.headers.location, { headers: options.headers }, (redirectRes) => {
             let data = '';
             redirectRes.on('data', (chunk) => (data += chunk));
@@ -279,7 +358,7 @@ function fetchLatestGitHubRelease(): Promise<any> {
                 reject(e);
               }
             });
-          });
+          }).on('error', reject);
           return;
         }
 
@@ -294,6 +373,8 @@ function fetchLatestGitHubRelease(): Promise<any> {
         });
       })
       .on('error', reject);
+    // Never hang forever — a stuck check would block every later check.
+    req.setTimeout(30_000, () => req.destroy(Object.assign(new Error('Update check timed out'), { code: 'ETIMEDOUT' })));
   });
 }
 
@@ -310,9 +391,10 @@ function downloadFileWithProgress(
       const parsedUrl = new URL(targetUrl);
       const client = parsedUrl.protocol === 'https:' ? https : http;
 
-      client
+      const req = client
         .get(targetUrl, { headers: { 'User-Agent': 'Axiom-Stock-Ledger-Updater' } }, (res) => {
           if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume(); // drain so this request finishes and its timeout can't fire
             return requestUrl(res.headers.location);
           }
 
@@ -334,8 +416,19 @@ function downloadFileWithProgress(
 
           res.pipe(fileStream);
 
+          // Connection dropped mid-download: discard the partial file.
+          res.on('error', (err) => {
+            fileStream.destroy();
+            fs.unlink(destPath, () => {});
+            reject(err);
+          });
+
           fileStream.on('finish', () => {
             fileStream.close();
+            if (total > 0 && transferred < total) {
+              fs.unlink(destPath, () => {});
+              return reject(Object.assign(new Error('Update download incomplete'), { code: 'ECONNRESET' }));
+            }
             resolve();
           });
 
@@ -345,6 +438,8 @@ function downloadFileWithProgress(
           });
         })
         .on('error', reject);
+      // Stalled connection: fail so the next periodic check can retry.
+      req.setTimeout(60_000, () => req.destroy(Object.assign(new Error('Update download stalled'), { code: 'ETIMEDOUT' })));
     };
 
     requestUrl(fileUrl);
